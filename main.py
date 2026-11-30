@@ -107,3 +107,53 @@ async def tick_stream(websocket: WebSocket):
                         await websocket.send_json({"symbol": sym, "ltp": PRICES[sym]})
     except WebSocketDisconnect:
         pass
+import random
+
+class IpoApplication(BaseModel):
+    app_id: str
+    symbol: str
+    company_name: str
+    lots: int
+    lot_size: int
+    bid_price: float
+    total_amount: float
+    retail_subscription_x: float = 3.5  # e.g., 7.30x for Foodlink F&B
+    status: str = "MANDATE_APPROVED"    # MANDATE_APPROVED | ALLOTTED | NOT_ALLOTTED
+
+ipo_applications: list[IpoApplication] = []
+
+@app.post("/api/ipos/apply")
+def apply_ipo(app_req: IpoApplication):
+    ipo_applications.append(app_req)
+    return {"status": "blocked", "application": app_req}
+
+@app.post("/api/ipos/simulate-allotment/{app_id}")
+def simulate_ipo_allotment(app_id: str):
+    for application in ipo_applications:
+        if application.app_id == app_id:
+            if application.status != "MANDATE_APPROVED":
+                return {"message": "Already processed", "application": application}
+            
+            # Realistic SEBI lottery probability: 1 / oversubscription (min 15% for demo fun)
+            win_prob = min(1.0, max(0.15, 1.0 / max(1.0, application.retail_subscription_x)))
+            is_allotted = random.random() <= win_prob
+            
+            if is_allotted:
+                application.status = "ALLOTTED"
+                shares_credited = application.lots * application.lot_size
+                return {
+                    "result": "ALLOTTED",
+                    "shares_credited": shares_credited,
+                    "avg_price": application.bid_price,
+                    "amount_debited": application.total_amount,
+                    "application": application
+                }
+            else:
+                application.status = "NOT_ALLOTTED"
+                return {
+                    "result": "NOT_ALLOTTED",
+                    "shares_credited": 0,
+                    "amount_unblocked": application.total_amount,
+                    "application": application
+                }
+    return {"error": "Application not found"}
