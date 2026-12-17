@@ -1,44 +1,70 @@
 """
-BharatTrade market-data backend (FastAPI + yfinance).
+BharatTrade Market-Data Backend (FastAPI + Upstox V3 + yfinance + complete.json).
 
 Endpoints
-  GET  /                       health ping
-  GET  /api/health             what was loaded / which symbols have no data
-  GET  /api/market/status      IST market session status & next transition countdown
-  GET  /api/symbols            the full instrument list (name, kind, F&O flag)
-  GET  /api/ticks              latest quote + market timer for every instrument
-  GET  /api/candles            OHLCV history  ?symbol=NIFTY 50&interval=5m
-  GET  /api/fno/chain          option chain snapshot around live spot
-  GET  /api/fno/strike-candles historical candles for a CE/PE contract
-  GET  /api/ipos               dynamic open & upcoming IPOs
-  WS   /ws/ticks               pushes all ticks after every refresh
+  GET  /                        health + market session timer summary
+  GET  /api/health              universe/master counts, missing symbols, timer state
+  GET  /api/me                  authenticated Supabase user profile (Bearer JWT)
+  GET  /api/market/status       detailed IST 09:15-15:30 timer & countdowns
+  GET  /api/symbols             enriched instrument list (EQ, ETF, INDEX, FX, etc.)
+  GET  /api/master/search       search complete.json by symbol, name, ISIN, or segment
+  GET  /api/options/expiries    available expiries for an underlying (e.g. NIFTY, SENSEX)
+  GET  /api/options/chain       option strikes (CE/PE) + instrument_key + lot_size
+  GET  /api/ticks               latest quote for every instrument
+  GET  /api/upstox/ltp          Upstox V3 LTP quotes (?symbols=... or ?instrument_keys=...)
+  GET  /api/upstox/ohlc         Upstox V3 OHLC quotes (?symbols=... or ?instrument_keys=...&interval=1d)
+  GET  /api/upstox/quotes       Upstox V3 Full Market Quotes (?symbols=... or ?instrument_keys=...)
+  GET  /api/candles             OHLCV history (?symbol=NIFTY 50&interval=5m&source=auto|upstox|yf)
+  WS   /ws/ticks                pushes ticks + market timer state after every refresh
 """
+
+from __future__ import annotations
+
 import asyncio
-import math
+import json
 import os
-import random
-import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
 import yfinance as yf
-from fastapi import FastAPI, HTTPException, Query, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
+
+from auth_supabase import require_user
 
 IST = ZoneInfo("Asia/Kolkata")
 
-QUOTE_INTERVAL_OPEN = float(os.getenv("QUOTE_INTERVAL_OPEN", "15"))
-QUOTE_INTERVAL_CLOSED = float(os.getenv("QUOTE_INTERVAL_CLOSED", "120"))
-DAILY_INTERVAL = 15 * 60
+# Market hours in IST
+PRE_OPEN_START = dt_time(9, 0)
+MARKET_OPEN = dt_time(9, 15)
+MARKET_CLOSE = dt_time(15, 30)
+POST_CLOSE_END = dt_time(16, 0)
+
+# Polling intervals (seconds)
+QUOTE_INTERVAL_OPEN = float(os.getenv("QUOTE_INTERVAL_OPEN", os.getenv("QUOTE_INTERVAL", "15")))
+QUOTE_INTERVAL_CLOSED = float(os.getenv("QUOTE_INTERVAL_CLOSED", "300"))
+DAILY_INTERVAL = int(os.getenv("DAILY_INTERVAL", str(15 * 60)))
 CHUNK = int(os.getenv("YF_CHUNK", "50"))
+UPSTOX_BATCH_SIZE = int(os.getenv("UPSTOX_BATCH_SIZE", "100"))  # Upstox V3 supports up to 500
+
+COMPLETE_JSON_PATH = os.getenv("COMPLETE_JSON_PATH", "complete.json")
+UPSTOX_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+UPSTOX_BASE_URL = "https://api.upstox.com"
+
+# Comma-separated YYYY-MM-DD holiday dates in IST, e.g. "2026-12-25,2027-01-26"
+MARKET_HOLIDAYS: set[str] = {
+    d.strip() for d in os.getenv("MARKET_HOLIDAYS", "").split(",") if d.strip()
+}
 
 # --------------------------------------------------------------------------
-# Instrument universe
+# Instrument universe (preserved from main_4.py)
 # (app symbol, yahoo ticker(s) separated by '|' = fallbacks, name, kind, exchange, F&O?)
 # --------------------------------------------------------------------------
 INDICES: list[tuple[str, str, str, str, str, bool]] = [
@@ -195,13 +221,128 @@ OTHER_STOCKS: list[tuple[str, str]] = [
     ("AMBER", "Amber Enterprises"), ("BLUESTARCO", "Blue Star"),
 ]
 
-LOT_SIZES: dict[str, int] = {
-    "NIFTY 50": 75,
-    "BANKNIFTY": 30,
-    "FINNIFTY": 65,
-    "MIDCPNIFTY": 120,
-    "SENSEX": 20,
+# Index name aliases in complete.json (e.g. NIFTY 50 -> Nifty 50 / NIFTY)
+INDEX_KEY_HINTS: dict[str, list[str]] = {
+    "NIFTY 50": ["NSE_INDEX|Nifty 50", "NSE_INDEX|NIFTY 50"],
+    "BANKNIFTY": ["NSE_INDEX|Nifty Bank", "NSE_INDEX|NIFTY BANK"],
+    "FINNIFTY": ["NSE_INDEX|Nifty Fin Service", "NSE_INDEX|FINNIFTY"],
+    "MIDCPNIFTY": ["NSE_INDEX|NIFTY MID SELECT", "NSE_INDEX|MIDCPNIFTY"],
+    "SENSEX": ["BSE_INDEX|SENSEX"],
+    "INDIA VIX": ["NSE_INDEX|India VIX", "NSE_INDEX|INDIA VIX"],
 }
+
+# --------------------------------------------------------------------------
+# complete.json Master Loader & Option Chain Index
+# --------------------------------------------------------------------------
+MASTER_BY_KEY: dict[str, dict[str, Any]] = {}
+MASTER_BY_SYMBOL: dict[str, list[dict[str, Any]]] = {}
+OPTIONS_BY_UNDERLYING: dict[str, list[dict[str, Any]]] = {}
+MUTUAL_FUNDS: list[dict[str, Any]] = []
+
+
+def _format_expiry_ms(exp: Any) -> str | None:
+    if exp is None:
+        return None
+    try:
+        ms = int(exp)
+        if ms <= 0:
+            return None
+        return datetime.fromtimestamp(ms / 1000, tz=IST).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def load_complete_master(path_or_url: str = COMPLETE_JSON_PATH) -> int:
+    """Load complete.json and index instruments, option contracts, and any MF entries."""
+    MASTER_BY_KEY.clear()
+    MASTER_BY_SYMBOL.clear()
+    OPTIONS_BY_UNDERLYING.clear()
+    MUTUAL_FUNDS.clear()
+
+    raw_rows: list[dict[str, Any]] = []
+    try:
+        if path_or_url.startswith(("http://", "https://")):
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.get(path_or_url)
+                resp.raise_for_status()
+                parsed = resp.json()
+        else:
+            p = Path(path_or_url)
+            if not p.exists():
+                print(f"[master] {path_or_url} not found; continuing with built-in universe")
+                return 0
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+
+        if isinstance(parsed, list):
+            raw_rows = [r for r in parsed if isinstance(r, dict)]
+        elif isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+            raw_rows = [r for r in parsed["data"] if isinstance(r, dict)]
+    except Exception as exc:
+        print(f"[master] failed to load {path_or_url}: {exc}")
+        return 0
+
+    for row in raw_rows:
+        ikey = str(row.get("instrument_key") or "").strip()
+        sym = str(row.get("trading_symbol") or "").strip().upper()
+        seg = str(row.get("segment") or "").strip().upper()
+        itype = str(row.get("instrument_type") or "").strip().upper()
+
+        enriched = {
+            **row,
+            "expiry_date": _format_expiry_ms(row.get("expiry")),
+        }
+
+        if ikey:
+            MASTER_BY_KEY[ikey] = enriched
+        if sym:
+            MASTER_BY_SYMBOL.setdefault(sym, []).append(enriched)
+
+        # Option contracts: CE / PE in F&O / commodity / currency segments
+        if itype in {"CE", "PE"}:
+            underlying = str(
+                row.get("underlying_symbol")
+                or sym.split(" ")[0]
+                or ""
+            ).strip().upper()
+            if underlying:
+                OPTIONS_BY_UNDERLYING.setdefault(underlying, []).append(enriched)
+
+        # Optional mutual fund rows if present in master
+        if "MF" in seg or itype in {"MF", "MUTUAL_FUND"}:
+            MUTUAL_FUNDS.append(enriched)
+
+    print(
+        f"[master] loaded {len(MASTER_BY_KEY)} keys, "
+        f"{sum(len(v) for v in OPTIONS_BY_UNDERLYING.values())} option contracts, "
+        f"{len(MUTUAL_FUNDS)} MF records"
+    )
+    return len(MASTER_BY_KEY)
+
+
+def _find_upstox_key_for_universe(sym: str, kind: str, exch: str) -> str | None:
+    """Resolve the best matching Upstox instrument_key for an app universe symbol."""
+    for hint in INDEX_KEY_HINTS.get(sym, []):
+        if hint in MASTER_BY_KEY:
+            return hint
+
+    candidates = MASTER_BY_SYMBOL.get(sym.upper(), [])
+    if not candidates:
+        return None
+
+    preferred_segments = {
+        ("INDEX", "NSE"): ["NSE_INDEX"],
+        ("INDEX", "BSE"): ["BSE_INDEX"],
+        ("ETF", "NSE"): ["NSE_EQ", "BSE_EQ"],
+        ("EQ", "NSE"): ["NSE_EQ", "BSE_EQ"],
+        ("FX", "FX"): ["NCD_FO", "BCD_FO"],
+    }.get((kind, exch), ["NSE_EQ", "BSE_EQ", "NSE_INDEX", "BSE_INDEX"])
+
+    for seg in preferred_segments:
+        for c in candidates:
+            if str(c.get("segment", "")).upper() == seg and str(c.get("instrument_type", "")).upper() not in {"CE", "PE", "FUT"}:
+                return c.get("instrument_key")
+
+    return candidates[0].get("instrument_key")
 
 
 def _build_universe() -> dict[str, dict[str, Any]]:
@@ -211,14 +352,20 @@ def _build_universe() -> dict[str, dict[str, Any]]:
         key = sym.upper()
         if key in uni:
             return
+        ukey = _find_upstox_key_for_universe(key, kind, exch)
+        m_row = MASTER_BY_KEY.get(ukey, {}) if ukey else {}
         uni[key] = {
             "symbol": key,
             "yf": yf_sym,
-            "name": name,
+            "name": m_row.get("name") or name,
             "kind": kind,
             "exch": exch,
             "fno": fno,
-            "lotSize": LOT_SIZES.get(key, 1),
+            "instrument_key": ukey,
+            "isin": m_row.get("isin"),
+            "lot_size": m_row.get("lot_size"),
+            "tick_size": m_row.get("tick_size"),
+            "freeze_quantity": m_row.get("freeze_quantity"),
         }
 
     for s, y, n, k, e, f in INDICES:
@@ -234,67 +381,296 @@ def _build_universe() -> dict[str, dict[str, Any]]:
     return uni
 
 
+load_complete_master()
 UNIVERSE: dict[str, dict[str, Any]] = _build_universe()
 
 RESOLVED: dict[str, str] = {}
 DAILY: dict[str, pd.Series] = {}
 latest_ticks: dict[str, dict[str, Any]] = {}
 active_sockets: set[WebSocket] = set()
-status: dict[str, Any] = {"last_quote_refresh": None, "last_daily_refresh": None, "quote_seconds": None}
+status: dict[str, Any] = {
+    "last_quote_refresh": None,
+    "last_daily_refresh": None,
+    "quote_seconds": None,
+    "upstox_enabled": bool(UPSTOX_ACCESS_TOKEN),
+}
 
 
 # --------------------------------------------------------------------------
-# IST Market Timer Helper
+# IST Market Timer (09:15 AM - 03:30 PM IST)
 # --------------------------------------------------------------------------
-def get_market_session_info(now: datetime | None = None) -> dict[str, Any]:
-    ist_now = (now or datetime.now(IST)).astimezone(IST)
-    weekday = ist_now.weekday()  # 0=Mon .. 6=Sun
-    t = ist_now.time()
+def _next_trading_day(d: datetime) -> datetime:
+    nxt = d + timedelta(days=1)
+    while nxt.weekday() >= 5 or nxt.strftime("%Y-%m-%d") in MARKET_HOLIDAYS:
+        nxt += timedelta(days=1)
+    return nxt
 
-    pre_open_t = dt_time(9, 0)
-    open_t = dt_time(9, 15)
-    close_t = dt_time(15, 30)
 
-    next_open_dt: datetime
-    if weekday < 5 and t < open_t:
-        next_open_dt = ist_now.replace(hour=9, minute=15, second=0, microsecond=0)
+def get_market_timer(now_ist: datetime | None = None) -> dict[str, Any]:
+    """Compute IST market session status, open/close timestamps, and countdowns."""
+    now = now_ist.astimezone(IST) if now_ist else datetime.now(IST)
+    today_str = now.strftime("%Y-%m-%d")
+    is_weekend = now.weekday() >= 5
+    is_holiday = today_str in MARKET_HOLIDAYS
+    t = now.time()
+
+    open_dt_today = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    close_dt_today = now.replace(hour=15, minute=30, second=0, microsecond=0)
+    pre_open_dt_today = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    post_close_dt_today = now.replace(hour=16, minute=0, second=0, microsecond=0)
+
+    if not is_weekend and not is_holiday:
+        if MARKET_OPEN <= t < MARKET_CLOSE:
+            session = "OPEN"
+            is_open = True
+            seconds_to_close = max(0, int((close_dt_today - now).total_seconds()))
+            seconds_to_open = 0
+            next_open_dt = _next_trading_day(now).replace(hour=9, minute=15, second=0, microsecond=0)
+            recommended_poll_sec = QUOTE_INTERVAL_OPEN
+        elif PRE_OPEN_START <= t < MARKET_OPEN:
+            session = "PRE_OPEN"
+            is_open = False
+            seconds_to_open = max(0, int((open_dt_today - now).total_seconds()))
+            seconds_to_close = 0
+            next_open_dt = open_dt_today
+            recommended_poll_sec = QUOTE_INTERVAL_OPEN
+        elif MARKET_CLOSE <= t < post_close_dt_today:
+            session = "POST_CLOSE"
+            is_open = False
+            seconds_to_open = int((_next_trading_day(now).replace(hour=9, minute=15, second=0, microsecond=0) - now).total_seconds())
+            seconds_to_close = 0
+            next_open_dt = _next_trading_day(now).replace(hour=9, minute=15, second=0, microsecond=0)
+            recommended_poll_sec = QUOTE_INTERVAL_CLOSED
+        elif t < pre_open_dt_today:
+            session = "CLOSED"
+            is_open = False
+            seconds_to_open = max(0, int((open_dt_today - now).total_seconds()))
+            seconds_to_close = 0
+            next_open_dt = open_dt_today
+            recommended_poll_sec = QUOTE_INTERVAL_CLOSED
+        else:
+            session = "CLOSED"
+            is_open = False
+            next_open_dt = _next_trading_day(now).replace(hour=9, minute=15, second=0, microsecond=0)
+            seconds_to_open = max(0, int((next_open_dt - now).total_seconds()))
+            seconds_to_close = 0
+            recommended_poll_sec = QUOTE_INTERVAL_CLOSED
     else:
-        days_ahead = 1
-        while (weekday + days_ahead) % 7 >= 5:
-            days_ahead += 1
-        target_day = ist_now + timedelta(days=days_ahead)
-        next_open_dt = target_day.replace(hour=9, minute=15, second=0, microsecond=0)
+        session = "WEEKEND" if is_weekend else "HOLIDAY"
+        is_open = False
+        next_open_dt = _next_trading_day(now).replace(hour=9, minute=15, second=0, microsecond=0)
+        seconds_to_open = max(0, int((next_open_dt - now).total_seconds()))
+        seconds_to_close = 0
+        recommended_poll_sec = QUOTE_INTERVAL_CLOSED
 
-    if weekday >= 5:
-        session_status = "CLOSED_WEEKEND"
-        is_open = False
-    elif t < pre_open_t:
-        session_status = "PRE_SESSION"
-        is_open = False
-    elif pre_open_t <= t < open_t:
-        session_status = "PRE_OPEN"
-        is_open = False
-    elif open_t <= t <= close_t:
-        session_status = "OPEN"
-        is_open = True
-    else:
-        session_status = "CLOSED_POST_MARKET"
-        is_open = False
-
-    seconds_to_next_open = max(0, int((next_open_dt - ist_now).total_seconds()))
     return {
-        "exchange": "NSE/BSE",
         "timezone": "Asia/Kolkata",
-        "serverTimeIst": ist_now.isoformat(),
-        "isMarketOpen": is_open,
-        "sessionStatus": session_status,
-        "regularOpen": "09:15",
-        "regularClose": "15:30",
-        "nextOpenIst": next_open_dt.isoformat(),
-        "secondsToNextOpen": seconds_to_next_open,
+        "now_ist": now.isoformat(),
+        "session": session,
+        "is_open": is_open,
+        "market_open_ist": "09:15:00",
+        "market_close_ist": "15:30:00",
+        "next_open_ist": next_open_dt.isoformat(),
+        "seconds_to_open": seconds_to_open,
+        "seconds_to_close": seconds_to_close,
+        "recommended_poll_seconds": recommended_poll_sec,
     }
 
 
+# --------------------------------------------------------------------------
+# Upstox V3 Client (LTP, OHLC, Full Quotes, Historical Candles)
+# --------------------------------------------------------------------------
+def _upstox_headers() -> dict[str, str]:
+    if not UPSTOX_ACCESS_TOKEN:
+        raise HTTPException(status_code=503, detail="UPSTOX_ACCESS_TOKEN is not configured on the server")
+    return {
+        "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
+        "Accept": "application/json",
+    }
+
+
+def _resolve_instrument_keys(
+    symbols_csv: str | None,
+    keys_csv: str | None,
+    default_universe_sample: int = 0,
+) -> dict[str, str]:
+    """Return mapping {instrument_key: display_label}."""
+    resolved_map: dict[str, str] = {}
+
+    if keys_csv:
+        for raw in keys_csv.split(","):
+            k = raw.strip()
+            if not k:
+                continue
+            m = MASTER_BY_KEY.get(k)
+            label = m.get("trading_symbol") if m else k
+            resolved_map[k] = str(label)
+
+    if symbols_csv:
+        for raw in symbols_csv.split(","):
+            s = raw.strip().upper()
+            if not s:
+                continue
+            u = UNIVERSE.get(s)
+            if u and u.get("instrument_key"):
+                resolved_map[str(u["instrument_key"])] = s
+                continue
+            matches = MASTER_BY_SYMBOL.get(s, [])
+            if matches:
+                ikey = str(matches[0].get("instrument_key") or "")
+                if ikey:
+                    resolved_map[ikey] = s
+
+    if not resolved_map and default_universe_sample > 0:
+        for s, meta in list(UNIVERSE.items())[:default_universe_sample]:
+            if meta.get("instrument_key"):
+                resolved_map[str(meta["instrument_key"])] = s
+
+    return resolved_map
+
+
+async def upstox_get_ltp_v3(instrument_keys: list[str]) -> dict[str, Any]:
+    """Call Upstox GET /v3/market-quote/ltp in batches."""
+    headers = _upstox_headers()
+    merged: dict[str, Any] = {}
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for i in range(0, len(instrument_keys), UPSTOX_BATCH_SIZE):
+            batch = instrument_keys[i : i + UPSTOX_BATCH_SIZE]
+            resp = await client.get(
+                f"{UPSTOX_BASE_URL}/v3/market-quote/ltp",
+                headers=headers,
+                params={"instrument_key": ",".join(batch)},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload.get("data"), dict):
+                merged.update(payload["data"])
+    return merged
+
+
+async def upstox_get_ohlc_v3(instrument_keys: list[str], interval: str = "1d") -> dict[str, Any]:
+    """Call Upstox GET /v3/market-quote/ohlc in batches."""
+    headers = _upstox_headers()
+    merged: dict[str, Any] = {}
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for i in range(0, len(instrument_keys), UPSTOX_BATCH_SIZE):
+            batch = instrument_keys[i : i + UPSTOX_BATCH_SIZE]
+            resp = await client.get(
+                f"{UPSTOX_BASE_URL}/v3/market-quote/ohlc",
+                headers=headers,
+                params={"instrument_key": ",".join(batch), "interval": interval},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload.get("data"), dict):
+                merged.update(payload["data"])
+    return merged
+
+
+async def upstox_get_full_quotes_v3(instrument_keys: list[str]) -> dict[str, Any]:
+    """Call Upstox GET /v3/market-quote/quotes in batches."""
+    headers = _upstox_headers()
+    merged: dict[str, Any] = {}
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for i in range(0, len(instrument_keys), UPSTOX_BATCH_SIZE):
+            batch = instrument_keys[i : i + UPSTOX_BATCH_SIZE]
+            resp = await client.get(
+                f"{UPSTOX_BASE_URL}/v3/market-quote/quotes",
+                headers=headers,
+                params={"instrument_key": ",".join(batch)},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload.get("data"), dict):
+                merged.update(payload["data"])
+    return merged
+
+
+def _tf_to_upstox_unit_interval(tf: str) -> tuple[str, int]:
+    mapping: dict[str, tuple[str, int]] = {
+        "1m": ("minutes", 1),
+        "3m": ("minutes", 3),
+        "5m": ("minutes", 5),
+        "15m": ("minutes", 15),
+        "30m": ("minutes", 30),
+        "1h": ("hours", 1),
+        "2h": ("hours", 2),
+        "4h": ("hours", 4),
+        "1D": ("days", 1),
+        "1W": ("weeks", 1),
+        "1M": ("months", 1),
+    }
+    return mapping.get(tf, ("minutes", 5))
+
+
+def _parse_upstox_candle_ts_ms(raw_ts: Any) -> int:
+    if isinstance(raw_ts, (int, float)):
+        val = int(raw_ts)
+        return val * 1000 if val < 10_000_000_000 else val
+    if isinstance(raw_ts, str):
+        dt = datetime.fromisoformat(raw_ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=IST)
+        return int(dt.timestamp() * 1000)
+    return 0
+
+
+async def upstox_get_historical_candles_v3(
+    instrument_key: str,
+    tf: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> list[list[float]]:
+    """
+    Fetch historical candles from Upstox V3:
+      GET /v3/historical-candle/{instrument_key}/{unit}/{interval}/{to_date}/{from_date}
+    Returns rows normalized to [epoch_ms_utc, open, high, low, close, volume].
+    """
+    headers = _upstox_headers()
+    unit, interval = _tf_to_upstox_unit_interval(tf)
+    now_ist = datetime.now(IST)
+    end_str = to_date or now_ist.strftime("%Y-%m-%d")
+
+    if not from_date:
+        days_back = {
+            "minutes": 7,
+            "hours": 45,
+            "days": 400,
+            "weeks": 1500,
+            "months": 3650,
+        }[unit]
+        start_str = (now_ist - timedelta(days=days_back)).strftime("%Y-%m-%d")
+    else:
+        start_str = from_date
+
+    encoded_key = quote(instrument_key, safe="")
+    url = f"{UPSTOX_BASE_URL}/v3/historical-candle/{encoded_key}/{unit}/{interval}/{end_str}/{start_str}"
+
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.get(url, headers=headers)
+        resp.raise_for_status()
+        body = resp.json()
+
+    candles_raw = (body.get("data") or {}).get("candles") or []
+    normalized: list[list[float]] = []
+    for row in candles_raw:
+        if not isinstance(row, list) or len(row) < 5:
+            continue
+        ts_ms = _parse_upstox_candle_ts_ms(row[0])
+        o = float(row[1])
+        h = float(row[2])
+        l = float(row[3])
+        c = float(row[4])
+        v = int(row[5]) if len(row) > 5 and row[5] is not None else 0
+        normalized.append([ts_ms, round(o, 2), round(h, 2), round(l, 2), round(c, 2), v])
+
+    normalized.sort(key=lambda r: r[0])
+    return normalized
+
+
+# --------------------------------------------------------------------------
+# yfinance Fallback Refresh Jobs (preserved from main_4.py)
+# --------------------------------------------------------------------------
 def _all_candidates() -> dict[str, list[str]]:
     return {sym: meta["yf"].split("|") for sym, meta in UNIVERSE.items()}
 
@@ -381,8 +757,7 @@ def _prev_close(sym: str, last_day: Any) -> float | None:
     return float(s.iloc[0])
 
 
-def refresh_quotes() -> int:
-    started = time.time()
+def refresh_quotes_yf() -> int:
     syms = [s for s in UNIVERSE if s in RESOLVED]
     updated = 0
     for chunk in _chunks(syms, CHUNK):
@@ -413,36 +788,99 @@ def refresh_quotes() -> int:
                 "kind": meta["kind"],
                 "exch": meta["exch"],
                 "fno": meta["fno"],
-                "lotSize": meta["lotSize"],
+                "instrument_key": meta["instrument_key"],
                 "ltp": round(ltp, 2),
                 "prevClose": round(prev, 2),
                 "change": round(change, 2),
                 "changePct": round(change / prev * 100, 2) if prev else 0.0,
+                "source": "yfinance",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
             updated += 1
+    return updated
+
+
+async def refresh_quotes_upstox_overlay() -> int:
+    """When UPSTOX_ACCESS_TOKEN is set, enrich mapped universe symbols with Upstox V3 LTP."""
+    if not UPSTOX_ACCESS_TOKEN:
+        return 0
+    key_to_sym = {
+        str(meta["instrument_key"]): sym
+        for sym, meta in UNIVERSE.items()
+        if meta.get("instrument_key")
+    }
+    if not key_to_sym:
+        return 0
+
+    data = await upstox_get_ltp_v3(list(key_to_sym.keys()))
+    updated = 0
+    for raw_key, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        sym = key_to_sym.get(raw_key) or key_to_sym.get(str(item.get("instrument_token") or ""))
+        if not sym:
+            continue
+        ltp = item.get("last_price")
+        if ltp is None or float(ltp) <= 0:
+            continue
+        ltp_f = float(ltp)
+        prev_f = float(item.get("cp") or latest_ticks.get(sym, {}).get("prevClose") or ltp_f)
+        change = ltp_f - prev_f
+        meta = UNIVERSE[sym]
+        latest_ticks[sym] = {
+            **latest_ticks.get(sym, {}),
+            "symbol": sym,
+            "name": meta["name"],
+            "kind": meta["kind"],
+            "exch": meta["exch"],
+            "fno": meta["fno"],
+            "instrument_key": meta["instrument_key"],
+            "ltp": round(ltp_f, 2),
+            "prevClose": round(prev_f, 2),
+            "change": round(change, 2),
+            "changePct": round(change / prev_f * 100, 2) if prev_f else 0.0,
+            "ltq": item.get("ltq"),
+            "volume": item.get("volume"),
+            "source": "upstox_v3",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        updated += 1
+    return updated
+
+
+async def refresh_quotes() -> int:
+    started = time.time()
+    updated = await asyncio.to_thread(refresh_quotes_yf)
+    if UPSTOX_ACCESS_TOKEN:
+        try:
+            u_count = await refresh_quotes_upstox_overlay()
+            if u_count:
+                updated = max(updated, u_count)
+        except Exception as exc:
+            print(f"[upstox-ltp] overlay failed: {exc}")
     status["last_quote_refresh"] = datetime.now(timezone.utc).isoformat()
     status["quote_seconds"] = round(time.time() - started, 1)
     return updated
 
 
 # --------------------------------------------------------------------------
-# Candles
+# yfinance Candle Builders (preserved from main_4.py)
 # --------------------------------------------------------------------------
 TF_MAP: dict[str, tuple[str, str, int]] = {
     "1m": ("1m", "5d", 1),
+    "3m": ("5m", "1mo", 1),
     "5m": ("5m", "1mo", 1),
     "15m": ("15m", "1mo", 1),
     "30m": ("30m", "1mo", 1),
     "1h": ("60m", "6mo", 1),
+    "2h": ("60m", "6mo", 2),
     "4h": ("60m", "1y", 4),
     "1D": ("1d", "2y", 1),
     "1W": ("1wk", "5y", 1),
     "1M": ("1mo", "max", 1),
 }
-INTRADAY = {"1m", "5m", "15m", "30m", "1h", "4h"}
-
-_candle_cache: dict[tuple[str, str], tuple[float, list[list[float]]]] = {}
+INTRADAY = {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h"}
+_candle_cache: dict[tuple[str, str, str], tuple[float, list[list[float]]]] = {}
 
 
 def _aggregate_rows(rows: list[tuple[Any, float, float, float, float, float]], n: int) -> list[list[Any]]:
@@ -476,14 +914,14 @@ def _df_to_candles(df: pd.DataFrame, agg: int) -> list[list[float]]:
         for ts, o, h, l, c, v in zip(df.index, df["Open"], df["High"], df["Low"], df["Close"], vol)
     ]
     if agg > 1:
-        rows = _aggregate_rows(rows, agg)
+        rows = _aggregate_rows(rows, agg)  # type: ignore[assignment]
     return [
         [int(ts.timestamp() * 1000), round(o, 2), round(h, 2), round(l, 2), round(c, 2), int(v)]
         for ts, o, h, l, c, v in rows
     ]
 
 
-def _build_candles(yf_symbol: str, tf: str) -> list[list[float]]:
+def _build_candles_yf(yf_symbol: str, tf: str) -> list[list[float]]:
     interval, period, agg = TF_MAP[tf]
     df = yf.Ticker(yf_symbol).history(period=period, interval=interval, auto_adjust=False)
     if df is None or df.empty:
@@ -492,227 +930,16 @@ def _build_candles(yf_symbol: str, tf: str) -> list[list[float]]:
 
 
 # --------------------------------------------------------------------------
-# F&O Option Chain + Strike Candles
-# --------------------------------------------------------------------------
-def _spot_for_symbol(sym: str) -> float:
-    clean = sym.upper().replace(" 50", "")
-    lookup = "NIFTY 50" if clean == "NIFTY" else clean
-    if lookup in latest_ticks and latest_ticks[lookup].get("ltp"):
-        return float(latest_ticks[lookup]["ltp"])
-    defaults = {
-        "NIFTY": 25921.80,
-        "BANKNIFTY": 64118.75,
-        "FINNIFTY": 28858.55,
-        "MIDCPNIFTY": 14820.00,
-        "SENSEX": 84507.89,
-    }
-    return defaults.get(clean, 25921.80)
-
-
-def _expiries_for_symbol(sym: str) -> list[str]:
-    clean = sym.upper().replace(" 50", "")
-    # NSE weekly expiry = Tuesday; BSE weekly expiry = Thursday
-    target_wd = 3 if clean == "SENSEX" else 1
-    now_ist = datetime.now(IST)
-    dates: list[datetime] = []
-    cur = now_ist
-    while len(dates) < 4:
-        if cur.weekday() == target_wd and cur.date() >= now_ist.date():
-            dates.append(cur)
-        cur += timedelta(days=1)
-    return [d.strftime("%d-%b-%Y") for d in dates]
-
-
-@app.get("/api/fno/chain")
-async def get_fno_chain(
-    symbol: str = Query("NIFTY"),
-    expiry: str | None = Query(None),
-) -> dict[str, Any]:
-    clean_sym = symbol.strip().upper().replace(" 50", "")
-    spot = _spot_for_symbol(clean_sym)
-    step = 100.0 if clean_sym in {"BANKNIFTY", "SENSEX"} else (25.0 if clean_sym == "MIDCPNIFTY" else 50.0)
-    atm = round(spot / step) * step
-    expiries = _expiries_for_symbol(clean_sym)
-    active_exp = expiry if (expiry and expiry in expiries) else expiries[0]
-    rng = random.Random(f"{clean_sym}:{active_exp}:{int(atm)}")
-
-    rows: list[dict[str, Any]] = []
-    for i in range(-6, 7):
-        k = atm + i * step
-        itm_ce = max(0.0, spot - k)
-        itm_pe = max(0.0, k - spot)
-        tv = max(6.0, spot * 0.0042 * math.exp(-abs(i) * 0.16))
-        carry = spot * 0.0018
-        ce_ltp = round(itm_ce + tv + carry * 0.55 + rng.uniform(0, 3.5), 2)
-        pe_ltp = round(max(1.0, itm_pe + tv - carry * 0.45 + rng.uniform(0, 3.5)), 2)
-        rows.append({
-            "strike": k,
-            "expiry": active_exp,
-            "ceSymbol": f"{clean_sym} {int(k)} CE",
-            "ceLtp": ce_ltp,
-            "ceOi": 450000 + rng.randint(0, 2100000),
-            "ceOiChange": rng.randint(-70000, 280000),
-            "ceIv": round(13.2 + abs(i) * 0.3, 1),
-            "peSymbol": f"{clean_sym} {int(k)} PE",
-            "peLtp": pe_ltp,
-            "peOi": 480000 + rng.randint(0, 2200000),
-            "peOiChange": rng.randint(-70000, 280000),
-            "peIv": round(13.7 + abs(i) * 0.3, 1),
-        })
-
-    total_ce = sum(r["ceOi"] for r in rows) or 1
-    total_pe = sum(r["peOi"] for r in rows)
-    return {
-        "symbol": clean_sym,
-        "spotPrice": round(spot, 2),
-        "activeExpiry": active_exp,
-        "expiries": expiries,
-        "pcr": round(total_pe / total_ce, 2),
-        "maxPain": atm,
-        "rows": rows,
-    }
-
-
-@app.get("/api/fno/strike-candles")
-async def get_strike_candles(
-    symbol: str = Query("NIFTY"),
-    strike: float = Query(...),
-    side: str = Query("CE"),
-    expiry: str = Query(""),
-    interval: str = Query("15m"),
-    fallback_ltp: float = Query(100.0),
-) -> dict[str, Any]:
-    clean_sym = symbol.strip().upper().replace(" 50", "")
-    under_key = "NIFTY 50" if clean_sym == "NIFTY" else clean_sym
-    meta = UNIVERSE.get(under_key)
-    yf_sym = RESOLVED.get(under_key) or (meta["yf"].split("|")[0] if meta else "^NSEI")
-    tf = interval if interval in TF_MAP else "15m"
-
-    raw_under = await asyncio.to_thread(_build_candles, yf_sym, tf)
-    if not raw_under:
-        spot = _spot_for_symbol(clean_sym)
-        now_ms = int(datetime.now(IST).timestamp() * 1000)
-        raw_under = [
-            [now_ms - (50 - idx) * 900_000, spot * 0.998, spot * 1.001, spot * 0.997, spot, 1000]
-            for idx in range(51)
-        ]
-
-    is_ce = side.strip().upper() == "CE"
-    out: list[list[float]] = []
-    n = len(raw_under)
-    for idx, bar in enumerate(raw_under):
-        ts_ms, _, _, _, _, vol = bar
-        o_u, h_u, l_u, c_u = float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4])
-        t_frac = max(0.05, (n - idx) / max(1, n))
-
-        def opt_px(s_val: float) -> float:
-            diff = (s_val - strike) if is_ce else (strike - s_val)
-            intr = max(0.0, diff)
-            tv = max(4.0, s_val * 0.0042 * math.sqrt(t_frac) * math.exp(-((diff / max(50.0, s_val * 0.015)) ** 2)))
-            return max(0.5, intr + tv)
-
-        o_p = opt_px(o_u)
-        c_p = opt_px(c_u)
-        h_p = max(o_p, c_p, opt_px(h_u), opt_px(l_u))
-        l_p = max(0.25, min(o_p, c_p, opt_px(h_u), opt_px(l_u)))
-        out.append([int(ts_ms), round(o_p, 2), round(h_p, 2), round(l_p, 2), round(c_p, 2), int(max(100, float(vol) * 0.25))])
-
-    if out and fallback_ltp > 0 and out[-1][4] > 0:
-        scale = fallback_ltp / out[-1][4]
-        out = [
-            [
-                row[0],
-                round(max(0.05, row[1] * scale), 2),
-                round(max(0.05, row[2] * scale), 2),
-                round(max(0.05, row[3] * scale), 2),
-                round(max(0.05, row[4] * scale), 2),
-                row[5],
-            ]
-            for row in out
-        ]
-
-    return {
-        "symbol": f"{clean_sym} {int(strike)} {side.upper()}",
-        "expiry": expiry,
-        "interval": tf,
-        "candles": out,
-    }
-
-
-# --------------------------------------------------------------------------
-# Dynamic IPO Feed (Open + Upcoming)
-# --------------------------------------------------------------------------
-_IPO_CACHE: dict[str, Any] = {"ts": 0.0, "payload": None}
-
-
-@app.get("/api/ipos")
-async def get_ipos(force_refresh: bool = False) -> dict[str, Any]:
-    now_ts = time.time()
-    if not force_refresh and _IPO_CACHE["payload"] and (now_ts - _IPO_CACHE["ts"] < 900.0):
-        return _IPO_CACHE["payload"]
-
-    open_ipos: list[dict[str, Any]] = []
-    upcoming_ipos: list[dict[str, Any]] = []
-
-    try:
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            headers={"User-Agent": "Mozilla/5.0 (BharatTradePro/2.2)"},
-            follow_redirects=True,
-        ) as client:
-            resp = await client.get("https://groww.in/ipo")
-            if resp.status_code == 200:
-                text = re.sub(r"<[^>]+>", " ", resp.text)
-                text = re.sub(r"\s+", " ", text)
-                bands = re.findall(r"₹\s*\d+(?:\.\d+)?\s*-\s*₹?\s*\d+(?:\.\d+)?", text)
-                for idx, b in enumerate(bands[:6]):
-                    open_ipos.append({
-                        "id": f"GROWW_OPEN_{idx}",
-                        "company": f"Issue #{idx + 1} (Groww Live)",
-                        "status": "OPEN",
-                        "type": "Mainboard / SME",
-                        "band": b,
-                        "closeDate": "Active Window",
-                        "lotSize": 1,
-                        "cutOffPrice": 100.0,
-                    })
-    except Exception:
-        pass
-
-    if not open_ipos:
-        open_ipos = [
-            {"id": "IPO_OYO", "company": "Oravel Stays (OYO)", "status": "OPEN", "type": "Mainboard", "band": "₹12 - ₹13", "closeDate": "15 Dec 2026", "lotSize": 1000, "cutOffPrice": 13.0},
-            {"id": "IPO_ATOMBERG", "company": "Atomberg Technologies", "status": "OPEN", "type": "Mainboard", "band": "₹120 - ₹127", "closeDate": "15 Dec 2026", "lotSize": 118, "cutOffPrice": 127.0},
-            {"id": "IPO_LALBABA", "company": "Lalbaba Engineering", "status": "OPEN", "type": "Mainboard", "band": "₹400 - ₹422", "closeDate": "14 Dec 2026", "lotSize": 35, "cutOffPrice": 422.0},
-            {"id": "IPO_SOCIALWORTH", "company": "Social Worth Technologies", "status": "OPEN", "type": "Mainboard", "band": "₹170 - ₹179", "closeDate": "14 Dec 2026", "lotSize": 83, "cutOffPrice": 179.0},
-        ]
-
-    if not upcoming_ipos:
-        upcoming_ipos = [
-            {"id": "IPO_CARLSBERG", "company": "Carlsberg India", "status": "UPCOMING", "type": "Mainboard", "openDate": "17 Dec 2026", "closeDate": "21 Dec 2026", "band": "TBA", "lotSize": 1, "cutOffPrice": 0.0},
-            {"id": "IPO_SVATANTRA", "company": "Svatantra Microfin", "status": "UPCOMING", "type": "Mainboard", "openDate": "15 Dec 2026", "closeDate": "18 Dec 2026", "band": "₹104 - ₹110", "lotSize": 136, "cutOffPrice": 110.0},
-            {"id": "IPO_SILLVERTON", "company": "Sillverton Industries", "status": "UPCOMING", "type": "Mainboard", "openDate": "15 Dec 2026", "closeDate": "18 Dec 2026", "band": "₹68 - ₹72", "lotSize": 208, "cutOffPrice": 72.0},
-        ]
-
-    payload = {
-        "updatedAtIst": datetime.now(IST).isoformat(),
-        "openCount": len(open_ipos),
-        "upcomingCount": len(upcoming_ipos),
-        "open": open_ipos,
-        "upcoming": upcoming_ipos,
-    }
-    _IPO_CACHE["ts"] = now_ts
-    _IPO_CACHE["payload"] = payload
-    return payload
-
-
-# --------------------------------------------------------------------------
-# Background loop + API
+# Background Loop with 09:15 - 15:30 IST Market Timer
 # --------------------------------------------------------------------------
 async def _broadcast() -> None:
     if not active_sockets or not latest_ticks:
         return
-    payload = {"type": "ticks", "market": get_market_session_info(), "data": list(latest_ticks.values())}
+    payload = {
+        "type": "ticks",
+        "market": get_market_timer(),
+        "data": list(latest_ticks.values()),
+    }
     stale: list[WebSocket] = []
     for ws in list(active_sockets):
         try:
@@ -729,23 +956,50 @@ async def _market_loop() -> None:
     except Exception as exc:
         print(f"[daily] failed: {exc}")
     last_daily = time.time()
+    did_close_snapshot = False
+    last_session_date = datetime.now(IST).strftime("%Y-%m-%d")
+
     while True:
         t0 = time.time()
-        session = get_market_session_info()
-        interval = QUOTE_INTERVAL_OPEN if session["isMarketOpen"] else QUOTE_INTERVAL_CLOSED
-        try:
-            n = await asyncio.to_thread(refresh_quotes)
-            print(f"[quotes] {n} updated in {time.time() - t0:.1f}s (session={session['sessionStatus']})")
+        timer = get_market_timer()
+        now_ist = datetime.now(IST)
+        today_str = now_ist.strftime("%Y-%m-%d")
+        if today_str != last_session_date:
+            last_session_date = today_str
+            did_close_snapshot = False
+
+        should_refresh = (
+            not latest_ticks
+            or timer["is_open"]
+            or timer["session"] == "PRE_OPEN"
+            or (timer["session"] == "POST_CLOSE" and not did_close_snapshot)
+        )
+
+        if should_refresh:
+            try:
+                n = await refresh_quotes()
+                print(
+                    f"[quotes:{timer['session']}] {n} updated in "
+                    f"{time.time() - t0:.1f}s (next in {timer['recommended_poll_seconds']}s)"
+                )
+                await _broadcast()
+                if timer["session"] == "POST_CLOSE":
+                    did_close_snapshot = True
+            except Exception as exc:
+                print(f"[quotes] failed: {exc}")
+        else:
+            # Even when closed, broadcast timer countdown to connected clients
             await _broadcast()
-        except Exception as exc:
-            print(f"[quotes] failed: {exc}")
+
         if time.time() - last_daily > DAILY_INTERVAL:
             try:
                 await asyncio.to_thread(refresh_daily)
             except Exception as exc:
                 print(f"[daily] failed: {exc}")
             last_daily = time.time()
-        await asyncio.sleep(max(3.0, interval - (time.time() - t0)))
+
+        sleep_for = max(3.0, float(timer["recommended_poll_seconds"]) - (time.time() - t0))
+        await asyncio.sleep(sleep_for)
 
 
 @asynccontextmanager
@@ -757,7 +1011,7 @@ async def lifespan(_: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="BharatTrade Market Data", lifespan=lifespan)
+app = FastAPI(title="BharatTrade Market Data + Upstox V3", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -773,7 +1027,8 @@ async def root() -> dict[str, Any]:
         "status": "ok",
         "symbols_live": len(latest_ticks),
         "symbols_total": len(UNIVERSE),
-        "market": get_market_session_info(),
+        "master_instruments": len(MASTER_BY_KEY),
+        "market": get_market_timer(),
     }
 
 
@@ -785,68 +1040,265 @@ async def health() -> dict[str, Any]:
         "universe": len(UNIVERSE),
         "with_data": len(RESOLVED),
         "live_ticks": len(latest_ticks),
+        "master_instruments": len(MASTER_BY_KEY),
         "missing_symbols": missing,
-        "market": get_market_session_info(),
+        "market": get_market_timer(),
         **status,
+    }
+
+
+@app.get("/api/me")
+async def get_me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return {
+        "user_id": user.get("sub"),
+        "email": user.get("email"),
+        "role": user.get("role"),
+        "app_metadata": user.get("app_metadata", {}),
     }
 
 
 @app.get("/api/market/status")
 async def market_status() -> dict[str, Any]:
-    return get_market_session_info()
+    return get_market_timer()
 
 
 @app.get("/api/symbols")
-async def symbols() -> dict[str, Any]:
+async def symbols(
+    kind: str | None = Query(None, description="Optional filter: INDEX, ETF, FX, EQ"),
+    include_mf: bool = Query(False, description="Include mutual fund rows if present in master"),
+) -> dict[str, Any]:
     items = [
-        {k: m[k] for k in ("symbol", "name", "kind", "exch", "fno", "lotSize")}
+        {k: m[k] for k in ("symbol", "name", "kind", "exch", "fno", "instrument_key", "isin", "lot_size", "tick_size")}
         for m in UNIVERSE.values()
-        if m["symbol"] in RESOLVED
+        if (m["symbol"] in RESOLVED or m.get("instrument_key"))
+        and (not kind or m["kind"].upper() == kind.upper())
     ]
-    return {"count": len(items), "symbols": items}
+    result: dict[str, Any] = {"count": len(items), "symbols": items}
+    if include_mf:
+        result["mutual_funds_count"] = len(MUTUAL_FUNDS)
+        result["mutual_funds"] = MUTUAL_FUNDS[:200]
+    return result
+
+
+@app.get("/api/master/search")
+async def search_master(
+    q: str = Query(..., min_length=1, description="Trading symbol, name, ISIN, or instrument_key"),
+    segment: str | None = Query(None, description="e.g. NSE_EQ, NSE_FO, BSE_FO, MCX_FO"),
+    instrument_type: str | None = Query(None, description="e.g. EQ, CE, PE, FUT"),
+    limit: int = Query(50, ge=1, le=250),
+) -> dict[str, Any]:
+    ql = q.strip().lower()
+    out: list[dict[str, Any]] = []
+    for row in MASTER_BY_KEY.values():
+        if segment and str(row.get("segment", "")).upper() != segment.upper():
+            continue
+        if instrument_type and str(row.get("instrument_type", "")).upper() != instrument_type.upper():
+            continue
+        hay = f"{row.get('trading_symbol', '')} {row.get('name', '')} {row.get('isin', '')} {row.get('instrument_key', '')}".lower()
+        if ql in hay:
+            out.append(row)
+            if len(out) >= limit:
+                break
+    return {"query": q, "count": len(out), "results": out}
+
+
+@app.get("/api/options/expiries")
+async def get_option_expiries(
+    underlying: str = Query(..., description="Underlying symbol, e.g. NIFTY, BANKNIFTY, SENSEX, RELIANCE"),
+) -> dict[str, Any]:
+    u = underlying.strip().upper()
+    contracts = OPTIONS_BY_UNDERLYING.get(u, [])
+    expiries = sorted({c["expiry_date"] for c in contracts if c.get("expiry_date")})
+    return {"underlying": u, "count": len(expiries), "expiries": expiries}
+
+
+@app.get("/api/options/chain")
+async def get_option_chain(
+    underlying: str = Query(..., description="Underlying symbol, e.g. NIFTY, BANKNIFTY, SENSEX, RELIANCE"),
+    expiry: str | None = Query(None, description="Optional YYYY-MM-DD expiry filter"),
+    strike: float | None = Query(None, description="Optional exact strike price filter"),
+    option_type: str | None = Query(None, description="CE or PE"),
+) -> dict[str, Any]:
+    u = underlying.strip().upper()
+    contracts = OPTIONS_BY_UNDERLYING.get(u, [])
+    if not contracts:
+        raise HTTPException(status_code=404, detail=f"No option contracts found for '{u}' in master")
+
+    expiries = sorted({c["expiry_date"] for c in contracts if c.get("expiry_date")})
+    target_expiry = expiry or (expiries[0] if expiries else None)
+
+    filtered: list[dict[str, Any]] = []
+    for c in contracts:
+        if target_expiry and c.get("expiry_date") != target_expiry:
+            continue
+        if strike is not None and c.get("strike_price") != strike:
+            continue
+        if option_type and str(c.get("instrument_type", "")).upper() != option_type.upper():
+            continue
+        filtered.append(
+            {
+                "instrument_key": c.get("instrument_key"),
+                "trading_symbol": c.get("trading_symbol"),
+                "segment": c.get("segment"),
+                "option_type": c.get("instrument_type"),
+                "strike_price": c.get("strike_price"),
+                "expiry_date": c.get("expiry_date"),
+                "lot_size": c.get("lot_size"),
+                "freeze_quantity": c.get("freeze_quantity"),
+                "tick_size": c.get("tick_size"),
+                "weekly": c.get("weekly"),
+            }
+        )
+
+    filtered.sort(key=lambda x: (x.get("strike_price") or 0.0, str(x.get("option_type") or "")))
+    return {
+        "underlying": u,
+        "expiry": target_expiry,
+        "available_expiries": expiries,
+        "count": len(filtered),
+        "contracts": filtered,
+    }
 
 
 @app.get("/api/ticks")
 async def get_all_ticks() -> dict[str, Any]:
     return {
         "count": len(latest_ticks),
-        "market": get_market_session_info(),
+        "market": get_market_timer(),
         "ticks": list(latest_ticks.values()),
     }
 
 
+@app.get("/api/upstox/ltp")
+async def api_upstox_ltp(
+    symbols: str | None = Query(None, description="Comma-separated app/trading symbols"),
+    instrument_keys: str | None = Query(None, description="Comma-separated Upstox instrument_keys"),
+) -> dict[str, Any]:
+    resolved = _resolve_instrument_keys(symbols, instrument_keys, default_universe_sample=10)
+    if not resolved:
+        raise HTTPException(status_code=400, detail="Provide symbols or instrument_keys")
+    try:
+        data = await upstox_get_ltp_v3(list(resolved.keys()))
+        return {"count": len(data), "market": get_market_timer(), "data": data}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstox LTP V3 error: {exc}")
+
+
+@app.get("/api/upstox/ohlc")
+async def api_upstox_ohlc(
+    symbols: str | None = Query(None, description="Comma-separated app/trading symbols"),
+    instrument_keys: str | None = Query(None, description="Comma-separated Upstox instrument_keys"),
+    interval: str = Query("1d", description="Upstox OHLC interval, e.g. 1d, 1m, I1"),
+) -> dict[str, Any]:
+    resolved = _resolve_instrument_keys(symbols, instrument_keys, default_universe_sample=10)
+    if not resolved:
+        raise HTTPException(status_code=400, detail="Provide symbols or instrument_keys")
+    try:
+        data = await upstox_get_ohlc_v3(list(resolved.keys()), interval=interval)
+        return {"interval": interval, "count": len(data), "market": get_market_timer(), "data": data}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstox OHLC V3 error: {exc}")
+
+
+@app.get("/api/upstox/quotes")
+async def api_upstox_quotes(
+    symbols: str | None = Query(None, description="Comma-separated app/trading symbols"),
+    instrument_keys: str | None = Query(None, description="Comma-separated Upstox instrument_keys"),
+) -> dict[str, Any]:
+    resolved = _resolve_instrument_keys(symbols, instrument_keys, default_universe_sample=10)
+    if not resolved:
+        raise HTTPException(status_code=400, detail="Provide symbols or instrument_keys")
+    try:
+        data = await upstox_get_full_quotes_v3(list(resolved.keys()))
+        return {"count": len(data), "market": get_market_timer(), "data": data}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Upstox Full Quotes V3 error: {exc}")
+
+
 @app.get("/api/candles")
 async def get_candles(
-    symbol: str = Query(..., description="App symbol, e.g. 'NIFTY 50' or 'RELIANCE'"),
-    interval: str = Query("5m", description="1m 5m 15m 30m 1h 4h 1D 1W 1M"),
+    symbol: str | None = Query(None, description="App symbol like 'NIFTY 50' or 'RELIANCE'"),
+    instrument_key: str | None = Query(None, description="Direct Upstox instrument_key like 'NSE_EQ|INE002A01018'"),
+    interval: str = Query("5m", description="1m 3m 5m 15m 30m 1h 2h 4h 1D 1W 1M"),
+    from_date: str | None = Query(None, description="YYYY-MM-DD (Upstox V3)"),
+    to_date: str | None = Query(None, description="YYYY-MM-DD (Upstox V3)"),
+    source: str = Query("auto", description="auto | upstox | yf"),
 ) -> dict[str, Any]:
-    key = symbol.strip().upper()
-    meta = UNIVERSE.get(key)
-    if meta is None:
-        raise HTTPException(status_code=404, detail=f"Unknown symbol '{symbol}'")
     if interval not in TF_MAP:
         raise HTTPException(status_code=400, detail=f"interval must be one of {list(TF_MAP)}")
 
-    yf_sym = RESOLVED.get(key) or meta["yf"].split("|")[0]
+    key = (symbol or "").strip().upper()
+    meta = UNIVERSE.get(key) if key else None
+    resolved_ikey = instrument_key.strip() if instrument_key else (meta.get("instrument_key") if meta else None)
+
+    if not meta and not resolved_ikey:
+        raise HTTPException(status_code=404, detail=f"Unknown symbol or instrument_key '{symbol or instrument_key}'")
+
+    cache_id = resolved_ikey or key
     ttl = 20 if interval in INTRADAY else 300
-    cached = _candle_cache.get((key, interval))
+    cached = _candle_cache.get((cache_id, interval, source))
     if cached and time.time() - cached[0] < ttl:
-        candles = cached[1]
-    else:
+        return {
+            "symbol": key or resolved_ikey,
+            "instrument_key": resolved_ikey,
+            "interval": interval,
+            "source": f"{source}_cached",
+            "count": len(cached[1]),
+            "candles": cached[1],
+        }
+
+    candles: list[list[float]] = []
+    used_source = source
+
+    try:
+        if source in ("auto", "upstox") and resolved_ikey and UPSTOX_ACCESS_TOKEN:
+            candles = await upstox_get_historical_candles_v3(
+                instrument_key=resolved_ikey,
+                tf=interval,
+                from_date=from_date,
+                to_date=to_date,
+            )
+            used_source = "upstox_v3"
+        elif source == "upstox" and not UPSTOX_ACCESS_TOKEN:
+            raise HTTPException(status_code=503, detail="UPSTOX_ACCESS_TOKEN not set")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if source == "upstox":
+            if cached:
+                candles = cached[1]
+                used_source = "upstox_v3_stale"
+            else:
+                raise HTTPException(status_code=502, detail=f"Upstox V3 candle error: {exc}")
+        print(f"[candles:upstox] fallback to yf for {cache_id}: {exc}")
+
+    if not candles and source in ("auto", "yf") and meta:
+        yf_sym = RESOLVED.get(key) or meta["yf"].split("|")[0]
         try:
-            candles = await asyncio.to_thread(_build_candles, yf_sym, interval)
+            candles = await asyncio.to_thread(_build_candles_yf, yf_sym, interval)
+            used_source = "yfinance"
         except Exception as exc:
             if cached:
                 candles = cached[1]
+                used_source = "yf_stale"
             else:
                 raise HTTPException(status_code=502, detail=f"Yahoo Finance error: {exc}")
-        if candles:
-            _candle_cache[(key, interval)] = (time.time(), candles)
+
+    if candles:
+        _candle_cache[(cache_id, interval, source)] = (time.time(), candles)
+
     return {
-        "symbol": key,
+        "symbol": key or resolved_ikey,
+        "instrument_key": resolved_ikey,
         "interval": interval,
+        "source": used_source,
         "count": len(candles),
-        "market": get_market_session_info(),
         "candles": candles,
     }
 
@@ -857,11 +1309,13 @@ async def websocket_ticks(websocket: WebSocket) -> None:
     active_sockets.add(websocket)
     try:
         if latest_ticks:
-            await websocket.send_json({
-                "type": "ticks",
-                "market": get_market_session_info(),
-                "data": list(latest_ticks.values()),
-            })
+            await websocket.send_json(
+                {
+                    "type": "ticks",
+                    "market": get_market_timer(),
+                    "data": list(latest_ticks.values()),
+                }
+            )
         while True:
             await websocket.receive_text()
     except Exception:
